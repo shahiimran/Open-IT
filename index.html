@@ -210,7 +210,7 @@
     </button>
   </form>
 
-  <p class="note">YouTube, TikTok, Instagram, Facebook, X — link paste kore Get MP3 chaplei hobe</p>
+  <p class="note">TikTok ar YouTube — link paste kore Get MP3 chaplei hobe</p>
 
   <div class="error" id="error" role="alert"></div>
 
@@ -284,31 +284,80 @@
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 
-  function askCobalt(body) {
-    return fetch('https://api.cobalt.tools/', {
-      method: 'POST',
-      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }).then(function (res) {
-      return res.json().catch(function () { return null; }).then(function (data) {
-        return { ok: res.ok, data: data };
+  var GENERIC_ERROR = 'Link ta thik ache kina dekho, abar try koro';
+  var UNSUPPORTED_ERROR = 'Instagram/Facebook ekhono support kore na — TikTok ar YouTube link dao';
+  var PIPED_INSTANCES = [
+    'https://piped.video',
+    'https://piped.privacyredirect.com',
+    'https://piped.smnz.de'
+  ];
+
+  function fetchJson(url, timeoutMs) {
+    var controller = ('AbortController' in window) ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+    return fetch(url, controller ? { signal: controller.signal } : undefined)
+      .then(function (res) {
+        if (timer) clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .catch(function (err) {
+        if (timer) clearTimeout(timer);
+        throw err;
       });
-    });
   }
 
-  function downloadUrlFrom(data) {
-    if (!data) return null;
-    if ((data.status === 'stream' || data.status === 'redirect' || data.status === 'tunnel') && data.url) {
-      return data.url;
+  function hostEndsWith(host, domain) {
+    return host === domain || host.slice(-(domain.length + 1)) === '.' + domain;
+  }
+
+  function youtubeId(u) {
+    var id = null;
+    if (hostEndsWith(u.hostname, 'youtu.be')) {
+      id = u.pathname.split('/')[1] || null;
+    } else if (u.pathname === '/watch') {
+      id = u.searchParams.get('v');
+    } else {
+      var m = u.pathname.match(/^\/(shorts|live|embed|v)\/([^/?#]+)/);
+      if (m) id = m[2];
     }
-    if (data.status === 'picker' && data.picker && data.picker.length) {
-      for (var i = 0; i < data.picker.length; i++) {
-        if (data.picker[i].type === 'audio' && data.picker[i].url) return data.picker[i].url;
-      }
-      if (data.audio) return data.audio;
-      return data.picker[0].url || null;
-    }
-    return null;
+    return (id && /^[\w-]{6,}$/.test(id)) ? id : null;
+  }
+
+  // TikTok: tikwm returns a direct MP3 url in data.music
+  function tiktokMp3(url) {
+    return fetchJson('https://www.tikwm.com/api/?url=' + encodeURIComponent(url), 20000)
+      .then(function (data) {
+        if (data && data.code === 0 && data.data && typeof data.data.music === 'string' && data.data.music) {
+          return data.data.music;
+        }
+        return null;
+      });
+  }
+
+  function bestAudioUrl(data) {
+    if (!data || !data.audioStreams || !data.audioStreams.length) return null;
+    var streams = data.audioStreams.filter(function (s) { return s && s.url; });
+    if (!streams.length) return null;
+    var preferred = streams.filter(function (s) {
+      return s.mimeType && (s.mimeType.indexOf('audio/mp4') === 0 || s.mimeType.indexOf('audio/webm') === 0);
+    });
+    var pool = preferred.length ? preferred : streams;
+    pool.sort(function (a, b) { return (b.bitrate || 0) - (a.bitrate || 0); });
+    return pool[0].url;
+  }
+
+  // YouTube: try each Piped instance until one answers with audio
+  function youtubeMp3(id) {
+    var attempt = function (i) {
+      if (i >= PIPED_INSTANCES.length) return Promise.resolve(null);
+      return fetchJson(PIPED_INSTANCES[i] + '/api/streams/' + encodeURIComponent(id), 15000)
+        .then(function (data) {
+          return bestAudioUrl(data) || attempt(i + 1);
+        })
+        .catch(function () { return attempt(i + 1); });
+    };
+    return attempt(0);
   }
 
   form.addEventListener('submit', function (e) {
@@ -316,21 +365,43 @@
     if (busy) return;
     var url = input.value.trim();
     hideMessages();
-    if (!url || !/^https?:\/\/\S+\.\S+/.test(url)) {
+
+    var parsed = null;
+    try { parsed = new URL(url); } catch (err) { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
       shake();
-      showError('Link ta thik ache kina dekho, abar try koro');
+      showError(GENERIC_ERROR);
       input.focus();
       return;
     }
+
+    var host = parsed.hostname.toLowerCase();
+    var job = null;
+    if (hostEndsWith(host, 'tiktok.com')) {
+      job = tiktokMp3(url);
+    } else if (hostEndsWith(host, 'youtube.com') || hostEndsWith(host, 'youtu.be')) {
+      var id = youtubeId(parsed);
+      if (!id) {
+        shake();
+        showError(GENERIC_ERROR);
+        input.focus();
+        return;
+      }
+      job = youtubeMp3(id);
+    } else if (hostEndsWith(host, 'instagram.com') || hostEndsWith(host, 'facebook.com') ||
+               hostEndsWith(host, 'fb.watch') || hostEndsWith(host, 'x.com') ||
+               hostEndsWith(host, 'twitter.com')) {
+      showError(UNSUPPORTED_ERROR);
+      return;
+    } else {
+      shake();
+      showError(GENERIC_ERROR);
+      input.focus();
+      return;
+    }
+
     setLoading(true);
-    askCobalt({ url: url, isAudioOnly: true, aFormat: 'mp3' })
-      .then(function (first) {
-        var dl = downloadUrlFrom(first.data);
-        if (dl) return dl;
-        // newer cobalt API field names, in case the old ones are rejected
-        return askCobalt({ url: url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' })
-          .then(function (second) { return downloadUrlFrom(second.data); });
-      })
+    job
       .then(function (dl) {
         setLoading(false);
         if (dl) {
@@ -338,12 +409,12 @@
           result.classList.add('show');
           result.scrollIntoView({ behavior: 'smooth', block: 'center' });
         } else {
-          showError('Link ta thik ache kina dekho, abar try koro');
+          showError(GENERIC_ERROR);
         }
       })
       .catch(function () {
         setLoading(false);
-        showError('Link ta thik ache kina dekho, abar try koro');
+        showError(GENERIC_ERROR);
       });
   });
 })();
